@@ -1,9 +1,6 @@
 # PolyVL
 
-One pristine **InternVL3-2B** base, several task specialists, and one router.
-**Laya** (a System-1 decision model) reads each request and picks a task. The
-service then loads **only the adapter that task needs** and releases the one
-the previous task used.
+PolyVL integrates four task specialists built on a frozen **InternVL3-2B** checkpoint. **LAYA** routes ordinary chat between the base model and the deepfake specialist. The deep-thinking switch, anomaly workspace, and portfolio workspace select their own specialist paths.
 
 | Task | What it does | Weights |
 |---|---|---|
@@ -15,7 +12,7 @@ the previous task used.
 
 The web UI has three workspaces:
 
-- **Chat**: Laya picks the base model, the reasoning adapter or the deepfake adapter for each message. Every reply shows which one answered and whether it was just loaded.
+- **Chat**: LAYA chooses between the base model and deepfake detection. The deep-thinking switch selects the reasoning adapter. Each reply shows which model answered and whether it was just loaded.
 - **Anomaly detection**: replays a TEP test-set run, detects the fault, and asks the anomaly adapter for a root-cause report. You can ask follow-up questions about the incident.
 - **Finance portfolio**: interactive multi-mode paper trading environment evaluating 49 Nifty equities with the state-aware InternVL3-2B + LoRA RL adapter. Supports Benchmark Replay (Jan 2025 – Jan 2026), 2026 YTD History Replay, and Live Real-Time Market trading with persistent JSON ledger.
 
@@ -44,133 +41,123 @@ This repository integrates four task specialists. Their training and evaluation 
 
 ## Architecture
 
-```
-            ┌──────────────────────────────────────────────┐
-request ──► │ Fine-tuned Laya router                       │
-            │  (router/trained_router.py)                  │
-            │  five-field state → questions.json model     │
-            │  → BASE | DEEPFAKE                           │
-            └───────────────┬──────────────────────────────┘
-                            │ task
-            ┌───────────────▼──────────────────────────────┐
-            │ AdapterService.lease(task)                   │
-            │  (router/adapter_service.py)                 │
-            │   AdapterResidency.activate(task)            │
-            │   (router/residency.py)                      │
-            │     • load on first use, nothing at start-up │
-            │     • ≤ 1 LoRA attached to the shared base   │
-            │     • task change ⇒ evict old, attach new    │
-            │     • deepfake ⇔ text tasks swap backbones   │
-            └───────────────┬──────────────────────────────┘
-                            │ resident model
-                    token stream (SSE) ──► UI
+PolyVL integrates four independently trained specialists around a frozen **InternVL3-2B** checkpoint. The backbone contains the **InternViT-300M** vision encoder, an **MLP projector** that maps visual features into the language model's input space, and the **Qwen2.5-1.5B** language model. Text-only tasks use the language path. Both general visual chat and image forensics use the vision path.
+
+A specialist package defines its own input preparation, LoRA weights, and output processing. Some packages also include learned modules outside the backbone, such as the deepfake classifier or the industrial anomaly detector. For a targeted matrix, LoRA computes `W_eff = W_base + (alpha / r) * U @ V`. The pretrained weights stay frozen, and the runtime attaches or detaches the adapter without merging it into the base checkpoint. Packages must match the checkpoint revision, tokenizer, preprocessing, PEFT target modules, and any required heads.
+
+The shared checkpoint defines which weights the packages target. In the demo, the normal inference service reuses a loaded backbone for chat and text adapters, while the image-forensics package instantiates a dedicated wrapper around the same base checkpoint. The portfolio workspace has its own policy and execution code.
+
+### Request dispatch
+
+```mermaid
+flowchart TB
+    UI["PolyVL web UI"]
+    UI --> CHAT["Chat: message and optional image"]
+    UI --> MON["Anomaly: select a TEP run"]
+    UI --> FIN["Finance: advance or rebalance a paper account"]
+    CHAT --> SWITCH{"Deep thinking enabled?"}
+    SWITCH -->|Yes| LR["Logical-reasoning adapter"]
+    SWITCH -->|No| STATE["Resolve attachment and saved analysis"]
+    STATE --> ROUTER{"Fine-tuned LAYA: BASE or DEEPFAKE"}
+    ROUTER -->|BASE| BASE["Unadapted InternVL3-2B"]
+    ROUTER -->|DEEPFAKE with a usable image| DF["Dedicated deepfake wrapper"]
+    MON --> DIAG["Detector, evidence synthesis, and diagnosis"]
+    DIAG --> RCA["Fault-report adapter"]
+    FIN --> POLICY["State-aware portfolio policy"]
+    POLICY --> PAPER["Paper execution and account update"]
+    LR --> SSE["Streaming answer or report"]
+    BASE --> SSE
+    DF --> SSE
+    RCA --> SSE
+    SSE --> UI
+    PAPER --> UI
 ```
 
-### Routing (fine-tuned Laya)
+| Entry point | Dispatch rule | Result |
+|---|---|---|
+| Chat, `POST /chat/stream` | Fine-tuned LAYA selects `BASE` or `DEEPFAKE` for ordinary chat turns. | General text or visual answer, or an authenticity verdict and supporting evidence. |
+| Chat with `deep_thinking=true` | The explicit switch selects the logical-reasoning adapter directly. | Parsed reasoning and final answer. |
+| Anomaly, `POST /anomaly/run` and `POST /anomaly/reason` | The workspace runs detection and diagnosis first, then requests reporting from structured incident evidence. The report endpoint retains the existing zero-shot router. | Detection timeline and diagnosis as JSON, then a streamed report or follow-up. |
+| Finance, `/finance/paper/*` | The selected paper account and market mode supply the state to the finance policy. | Decision record, simulated trades, and updated account snapshot. |
+| Research, `POST /route/laya/predict` | The separate zero-shot `LayaRouter` supports `deepfake`, `anomaly`, `reasoning`, and `general`. | A stream with routing and generation receipts. |
 
-Chat turns are routed by the checkpoint trained in the `Router` project
-(`models/laya_router`, SHA-256 `cbca78ad…97e8`), loaded by
-`router/trained_router.py`. It is asked the question the checkpoint was fitted
-on — `BASE` or `DEEPFAKE` — over the five-field runtime state:
+### Chat state and binary routing
+
+The fine-tuned LAYA checkpoint (`models/laya_router`, loaded by `router/trained_router.py`) uses a ModernBERT-large encoder and a typed-choice head. `router/conversations.py` resolves the active image, validates attachment availability and format, and retrieves any saved forensic result. The decision input has five fields:
 
 ```json
-{"message": "...", "assets": [], "active_image_id": null,
- "last_analysis": null, "history": []}
+{
+  "message": "...",
+  "assets": [],
+  "active_image_id": null,
+  "last_analysis": null,
+  "history": []
+}
 ```
 
-`router/conversations.py` builds that state server-side: real recent turns,
-trusted attachment metadata (`id/kind/availability/support`), and the last
-analysis in the archive's `{asset_id, confidence, evidence_summary, verdict}`
-shape. Pixels never enter it, and `deep_thinking` is not part of it.
+The classifier scores the message and trusted metadata. The selected inference path receives any required image pixels. The demo keeps `history: []` for the LAYA decision and uses the saved transcript for generation context. Each turn resolves one image. A new upload or explicit image ID takes priority. An implicit follow-up can use the active image within six transcript entries of the upload, and a later turn can select an earlier image through an explicit reference. For a follow-up with a saved image, the demo can score the request with and without attachment metadata. An image-conditioned `DEEPFAKE` decision at probability 0.50 or higher can dispatch the image when it remains available and supported.
 
-- `BASE` → the shared base model, with the actual image passed through
-  InternVL's multimodal interface when one is attached.
-- `DEEPFAKE` → the existing forensic pipeline (classifier verdict, telemetry,
-  tagged reasoning), only when the active asset is available and supported.
-- `deep_thinking=true` → the LR (reasoning) adapter directly; no router call.
+For example, **Describe this image** uses `BASE`, **Check whether this image is a deepfake** can invoke `DEEPFAKE`, and **Explain your earlier verdict** can use `BASE` with the saved forensic record. The server can reuse the original verdict, per-face scores, hotspots, and spectral evidence when generating a follow-up. It persists chat turns and forensic results in `data/chat_history.sqlite3` by default. `FINAL_CHAT_DB` overrides the database path. The **Conversations** sidebar reopens saved transcripts, images, and analysis records. Routing scores, token-budget information, and model-selection receipts are available in the stream and in `logs/chat_runs.jsonl`.
 
-There are no keyword rules, modality short-circuits or canned replies: an
-attachment never bypasses the checkpoint, and "describe the person in this
-image" is decided on the message, not on the presence of a file. Residual
-context overflow drops the oldest history turns first (the message is
-serialized first), and the receipt reports `history_dropped` rather than
-silently losing the request.
+### Four specialist pipelines
 
-After a deepfake run the verdict, score, hotspot/spectral evidence and the
-user-visible explanation are stored against that conversation and image. A
-follow-up such as "Explain that verdict" is routed again (normally `BASE`) and
-receives the recorded analysis — not a second forensic pass; an explicit rerun
-is what sends it back to `DEEPFAKE`.
+| Specialist | Input preparation | Learned components | Decision and output |
+|---|---|---|---|
+| Deepfake detection | Resolve the active image, detect faces with YOLOv8, and select whole-image or per-face crops. | Vision LoRA (`r=16`), language LoRA (`r=64`), and a classifier combining visual and frequency features. | The classifier supplies `p(FAKE)` and the verdict. The language branch uses the visual tokens and classifier telemetry to explain it. |
+| Industrial monitoring | Replay 52 TEP process variables. An LSTM autoencoder and CVA/DPCA residual statistics identify anomalous windows. The system builds event evidence and runs a boosted-tree diagnosis with an open-set outcome. | A normal-operation detector, a diagnosis classifier, and a supervised report-writer LoRA (`r=16`). | The numerical pipeline supplies the diagnosis. The adapter turns that diagnosis and sensor evidence into an operator report or follow-up. |
+| Logical reasoning | Format the question and premises with the reasoning package's prompt. | Supervised language LoRA (`r=64`) trained on solver-verified and proof-derived targets with instruction rehearsal. | Parse the generated reasoning and answer fields. |
+| Portfolio allocation | Render current cash, holdings, and per-stock features such as recent returns, volatility, price, and affordable shares for 49 equities. | Deployed stage F language LoRA (`r=16`) on attention and the output head, trained with a simulated reward. | Convert grade probabilities into stock scores, select up to 15 names, apply allocation and turnover rules, and simulate whole-share orders. |
 
-The PolyVL demo shares a light/dark theme across Chat, Anomaly detection and Finance RL. The process monitor opens on the detector score and incident status. Expand **Explore sensors** for the heatmap, rankings and trace. Finance RL shows paper-account performance with separate **Holdings**, **Activity** and **Decision record** views. Select **View decision** on an activity to inspect its allocation and execution details.
+#### Deepfake detection
 
-**Saved chats.** Use the searchable **Conversations** sidebar to reopen a chat or **New conversation** to start another. Each chat has a menu to rename or permanently delete it and its uploads. The theme switch is in the top navigation. Saved forensic replies reopen with the verdict, confidence, image evidence and per-face results from the original analysis. Completed replies and attachment rejection messages are saved locally in `data/chat_history.sqlite3`. Set `FINAL_CHAT_DB` to choose another path. The browser remembers the chat IDs, titles and last selection for this origin. Reopening a chat restores its transcript, uploads and recorded forensic results. Upload positions remain stable across restarts. This feature applies to the Chat tab only.
+```mermaid
+flowchart LR
+    IMG["Selected image"] --> FACE["YOLOv8-face and crop selection"]
+    FACE --> VISION["InternViT with vision LoRA"]
+    FACE --> FFT["2-D FFT and frequency CNN"]
+    VISION --> VF["Class token and attention pooling"]
+    VF --> HEAD["Classifier head"]
+    FFT --> HEAD
+    HEAD --> SCORE["Per-face fake probability and verdict"]
+    SCORE --> AGG["Image verdict from maximum fake score"]
+    HEAD --> PREFIX["Verdict, spectral ratio, and hotspots"]
+    VISION --> PROJECT["Visual tokens through MLP projector"]
+    PREFIX --> LM["Qwen language model with forensic LoRA"]
+    PROJECT --> LM
+    LM --> EXPLAIN["Forensic rationale"]
+    AGG --> RECORD["Stream and persist the forensic result"]
+    EXPLAIN --> RECORD
+```
 
-Chat routes one image per turn. A current upload or image ID takes priority.
-Within six transcript entries of an upload, an implicit follow-up can use the
-active image. Later in the same conversation, an explicit reference such as
-“the earlier portrait” or “the photo I uploaded” can still select that image.
+A lone face covering at least 5% of the image uses the whole-image path. For a group photo or a smaller single face, the crop path adds 30% context before squaring the crop. Face boxes below the 96-pixel cutoff are marked too small for judgment. If the detector finds no faces, the pipeline uses the whole image and records that condition. The classifier combines the InternViT class token, attention-pooled patch tokens, and a frequency embedding from a 2-D FFT. For images scored per face, the demo uses the maximum fake probability for the image verdict and prioritizes the highest-scoring face for the detailed explanation.
 
-For a follow-up with a stored image, the router evaluates the message with and
-without the image metadata. The image-conditioned DEEPFAKE choice at probability
-0.50 or above dispatches the selected image to the forensic adapter. Ordinary
-visual questions can use the same stored pixels on BASE.
+#### Industrial monitoring
 
-Because LAYA was fine-tuned on single messages and asset availability, routing
-context sends `history: []` to LAYA to prevent cross-turn transcript pollution.
-Generation context maintains the full persistent transcript.
+The replay engine groups anomalous windows into incidents and builds an evidence record with sensor deviations, onset order, and relevant process context. The diagnosis stage supplies a fault label or an open-set outcome. The writer receives the structured evidence and fixed diagnosis in its prompt and generates the report. This lets the UI show the diagnosis, supporting sensor evidence, and generated explanation as separate fields.
 
-### Multi-Face YOLO Detection & Context Cropping Pipeline
+#### Logical reasoning
 
-When an authenticity check (`DEEPFAKE`) runs on an uploaded image, the system
-executes the YOLO multi-face pipeline (`deepfake/face_detect.py`, `models/yolov8n-face.pt`):
+The deep-thinking control activates the logical-reasoning LoRA for the current chat turn. The prompt carries the premises and question into the language model. The response parser extracts the final answer alongside the reasoning text for display.
 
-1. **Detection**: YOLO face detector identifies all face bounding boxes (letterbox 640, conf ≥ 0.25, NMS 0.50).
-2. **Routing Contract**:
-   - **Passthrough (Lone Portrait Face)**: If exactly 1 face is detected and covers ≥ 5% (0.05) of the frame area, it takes the untouched whole-image path (`inference.py` parity).
-   - **Multi-Crop (`per_face`)**: If ≥ 2 faces are detected (or a lone face occupying < 5% of a wide scene), each face ≥ 96 px is cropped with a **30% background context ring** (`margin=0.30`) and squared. This retains hairline/jaw/neck blending seams and avoids synthetic texture.
-   - **Fallback (`no_face`)**: If 0 faces are detected, the whole image is evaluated and flagged `faces_detected: 0`.
-3. **Batched Classification & Telemetry**: Each face crop is preprocessed (448px visual tokens + 224px 2D FFT spectrum) and passed through the classifier head, computing per-face probabilities, confidences, attention hotspots, and spectral ratios.
-4. **Threat Aggregation & Reasoning**:
-   - Aggregation uses worst-case `max(p_fake)`: a single forged face renders the document `FAKE`.
-   - The primary suspicious face (highest `p_fake`) is selected for in-depth, grounded LLM reasoning (`<fast>`, `<planning>`, `<reasoning>`, `<reflection>`, `<conclusion>`, `<answer>`).
-5. **Persistence**: The full multi-face breakdown (`faces_detected`, `faces_analyzed`, per-face boxes and scores) is recorded in `Analysis` and included in SSE `verdict` and `analysis_saved` events, so subsequent follow-ups to BASE accurately reflect all evaluated faces.
+#### Portfolio allocation
 
-The anomaly endpoint (`/anomaly/reason`) and the research endpoint
-(`/route/laya/predict`) keep the four-way zero-shot `LayaRouter`
-(`router/laya_router.py`) for `deepfake / anomaly / reasoning / general`; its
-image short-circuit was removed so it also routes on the message.
+The portfolio API prepares a text snapshot from the simulated account and market data. The stage F policy reads the language model's probabilities for grades `A` through `G` at each stock's grade position. The policy maps those probabilities to scores, projects selected scores into target weights, and applies its turnover rules. The paper execution engine converts the targets into whole-share orders under the account's cash and fee constraints. Replay and live-quote modes both operate on a simulated account. The live paper-trading mode saves cash, positions, fees, and decision records in its local JSON ledger.
 
-Every routing receipt carries the serialized input, the checkpoint's route and
-probabilities, and the token budget; the same data is written to
-`logs/chat_runs.jsonl`.
+### Adapter residency and streaming
 
-### Adapter residency (lazy load and swap)
+`router/adapter_service.py` acquires a lease for work coordinated by `router/residency.py`. The lease covers both model activation and generation, so a concurrent stream waits before swapping weights. The normal lifecycle is:
 
-`router/residency.py` decides what is on the device:
+1. **Acquire.** Wait up to `FINAL_LEASE_TIMEOUT` (600 seconds by default). The server reports a busy condition if the wait expires.
+2. **Activate.** Load weights lazily on first use, reuse the current runner for the same task, or detach the previous LoRA before attaching the next. General chat runs on the unadapted backbone.
+3. **Run.** Stream model-selection details and task output over server-sent events. An invalid adapter attachment fails explicitly and clears the partially configured shared model so the next request can reload it.
+4. **Release.** Release the lease after completion or cancellation. Loaded weights can remain resident for the next request.
 
-| Request sequence | What happens |
+| `FINAL_ADAPTER_POLICY` | Residency behavior |
 |---|---|
-| first `reasoning` | load base, attach `reasoning` |
-| `reasoning` again | reuse (no I/O) |
-| `anomaly` | detach `reasoning` (unwrap, **not** merged), attach `anomaly` |
-| `general` | detach the LoRA; the bare base answers |
-| `deepfake` (image) | detach the LoRA and release the shared base, then load the deepfake wrapper |
-| any text task after that | release the deepfake wrapper and load the base again (plus the LoRA if needed) |
+| `swap` (default) | Switching between the shared backbone and the deepfake wrapper releases the previous backbone before loading the other. |
+| `keep` | After first use, both can stay loaded. At most one task LoRA is attached to the shared backbone at a time. |
 
-Two policies are available through `FINAL_ADAPTER_POLICY`:
-
-- `swap` (default): only one backbone is on the GPU at a time. This is the safe choice for small GPUs.
-- `keep`: once loaded, the shared base and the deepfake wrapper both stay resident. Use it on large GPUs. LoRAs are still attached one at a time.
-
-Each request holds a **lease** on the model: swap, then generate, then release.
-A second request cannot swap weights while a stream is running. It waits, up to
-`FINAL_LEASE_TIMEOUT` seconds (600 by default), and then gets a "busy" notice.
-If the client disconnects, generation stops and the lease is released.
-
-A text-only "is this face fake?" request has no executable image, so the
-checkpoint answers BASE and the base model replies that it cannot see one — no
-forensic weights are loaded and the resident adapter stays where it is.
+The single-worker launch configuration keeps residency state and the lease within one server process. `/adapters/status` reports the active task, loaded model state, and recent swaps. See [API](#api) for stream event types and [Adapters and paths](#adapters-and-paths) for local weight locations.
 
 ---
 
