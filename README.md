@@ -19,6 +19,27 @@ The web UI has three workspaces:
 - **Anomaly detection**: replays a TEP test-set run, detects the fault, and asks the anomaly adapter for a root-cause report. You can ask follow-up questions about the incident.
 - **Finance portfolio**: interactive multi-mode paper trading environment evaluating 49 Nifty equities with the state-aware InternVL3-2B + LoRA RL adapter. Supports Benchmark Replay (Jan 2025 – Jan 2026), 2026 YTD History Replay, and Live Real-Time Market trading with persistent JSON ledger.
 
+## Domain repositories and model weights
+
+This repository integrates four task specialists. Their training and evaluation code lives in the domain repositories below. The Hugging Face releases provide the corresponding adapter packages for InternVL3-2B.
+
+| Domain | GitHub code | Hugging Face adapter |
+|---|---|---|
+| Deepfake detection | [LY_C68](https://github.com/git-push-kar/LY_C68) | [PolyVL-deepfake-lora](https://huggingface.co/Pushkarrrr15151/PolyVL-deepfake-lora) (gated, manual approval) |
+| Industrial anomaly detection and fault reporting | [C68-Anomaly](https://github.com/git-push-kar/C68-Anomaly) | [PolyVL-tep-report-lora](https://huggingface.co/Pushkarrrr15151/PolyVL-tep-report-lora) |
+| Logical reasoning | [C68-LR](https://github.com/git-push-kar/C68-LR) | [PolyVL-logic-lora](https://huggingface.co/Pushkarrrr15151/PolyVL-logic-lora) |
+| Simulated portfolio allocation | [C68-FinanceRL](https://github.com/git-push-kar/C68-FinanceRL) | [PolyVL-finance-lora](https://huggingface.co/Pushkarrrr15151/PolyVL-finance-lora) |
+
+- **Chat router:** [Router code](https://github.com/parth1056/Router) and the [PolyVL-router-laya checkpoint](https://huggingface.co/Pushkarrrr15151/PolyVL-router-laya).
+- **Industrial diagnosis comparison:** [PolyVL-tep-protocol-a-lora](https://huggingface.co/Pushkarrrr15151/PolyVL-tep-protocol-a-lora) is the stand-alone classifier adapter evaluated alongside the reporting pipeline.
+
+## Custom datasets
+
+| Hugging Face dataset | Contents | License |
+|---|---|---|
+| [PolyVL-router-requests](https://huggingface.co/datasets/Pushkarrrr15151/PolyVL-router-requests) | 2,500 reviewed synthetic requests for routing between general chat and image authenticity checks, with provenance and review decisions. | CC BY 4.0 |
+| [PolyVL-tep-report-distill](https://huggingface.co/datasets/Pushkarrrr15151/PolyVL-tep-report-distill) | Tennessee Eastman Process incident evidence paired with teacher-generated fault reports and follow-up answers. | CC BY 4.0 |
+
 ---
 
 ## Architecture
